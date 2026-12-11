@@ -53,3 +53,19 @@ INPUT_OUTLINE: "/home/groueix/tiling/results.pkl" # This has to change
 CROP_RENDERINGS: True
 SYMMETRY_EXPERIMENT: False # If set to true, two copies of the same tile will be optimized via SDS. This is equivalent to operating in a wallpaper group with additional symmetry constraints e.g. two copies of a tile which has reflectional symmetry.
 UV : "FIXED" # FIXED or SPATIAL, if SPATIAL uv(x,y) = x,y reset at every iteration
+
+### colour experiments (see README.md). The defaults reproduce the original behaviour.
+TEXTURE_PARAM: "rgb"  # "rgb" (original: BW / RGB clipped texture) or "lumchroma" (full-res luminance Y + low-res bounded chroma Cb,Cr)
+CHROMA_RES: 128       # resolution of the chroma map (lumchroma)
+CHROMA_MAX: 0.3       # |Cb|,|Cr| <= CHROMA_MAX via tanh (full YCbCr range is 0.5)
+LR_CHROMA: 1e-2
+COLOR_FROM_STEP: 0    # lumchroma: chroma is forced to 0 (grey texture, i.e. BW) before this step; all modes: LOSS_COLOR/GUIDANCE_SCALE_COLOR are used from this step
+LOSS: "sds"           # sds | csd | nfsd | bridge | apg
+LOSS_COLOR: null      # loss from COLOR_FROM_STEP on (null = LOSS)
+GUIDANCE_SCALE_COLOR: null  # guidance scale from COLOR_FROM_STEP on (null = GUIDANCE_SCALE)
+APG_ETA: 0.0
+APG_NORM_THRESHOLD: 0.0     # 0 disables
+SRC_PROMPT_NFSD: "unrealistic, blurry, low quality, out of focus, ugly, low contrast, dull, dark, low-resolution, gloomy"
+SRC_PROMPT_BRIDGE: "oversaturated, smooth, pixelated, cartoon, foggy, hazy, blurry, bad structure, noisy, malformed"
+INIT_FROM_PKL: ""     # path to a results.pkl of a finished run: geometry is frozen and only the texture is optimised (colorisation)
+NO_TEXTURE_DROP_WHEN_FROZEN: True  # once geometry is frozen, texture drop is useless (it only trains the silhouette)

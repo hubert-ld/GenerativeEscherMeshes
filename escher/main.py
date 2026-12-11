@@ -71,6 +71,11 @@ class Escher:
         conf_file = cli_conf.get("CONF_FILE", "configs/base.yaml")
         base_conf = OmegaConf.load(PATH / f"{conf_file}")
         args = OmegaConf.merge(base_conf, cli_conf)
+        if args.get("INIT_FROM_PKL", ""):
+            # Colorisation of a finished run: geometry frozen from the first step.
+            args.ONLY_TEXTURE_FROM_THIS_POINT = 0
+        if args.get("TEXTURE_PARAM", "rgb") == "lumchroma":
+            assert args.CLAMP_TEXTURE and args.OPTIMISE_TEXTURE_MAP and not args.USE_HSV, "lumchroma needs a clipped texture map"
 
         # A finished run leaves a DONE file: relaunching the same command is then a no-op.
         done_flag = os.path.join(args.OUTPUT_DIR, "DONE")
@@ -211,6 +216,12 @@ class Escher:
                 negative_embedding = [negative_embedding] * self.args.IMAGE_BATCH_SIZE
                 self.text_embeds = torch.cat(positive_embedding + negative_embedding)
                 self.batch_size_per_prompt = batch_size_per_prompt
+
+            B = self.args.IMAGE_BATCH_SIZE
+            self.src_embeds = {
+                "nfsd": torch.cat([self.guidance_model.get_text_embeds(self.args.get("SRC_PROMPT_NFSD", ""))] * B),
+                "bridge": torch.cat([self.guidance_model.get_text_embeds(self.args.get("SRC_PROMPT_BRIDGE", ""))] * B),
+            }
 
             del self.guidance_model.text_encoder
 
@@ -369,6 +380,12 @@ class Escher:
         else:
             self.color_parameters = torch.nn.Parameter(torch.rand(self.W.shape[0], self.num_channels))
 
+        self.chroma_parameters = None
+        if self.args.get("TEXTURE_PARAM", "rgb") == "lumchroma":
+            r = self.args.CHROMA_RES
+            # tanh(0) = 0: the texture starts grey (pure luminance)
+            self.chroma_parameters = torch.nn.Parameter(torch.zeros(1, r, r, 2, device=self.device))
+
         # global_A = torch.nn.Parameter(torch.eye(2,device='cuda:0'))
         # self.global_theta = torch.nn.Parameter(torch.zeros(1, device="cuda:0"))
         # self.global_sym_ab = torch.nn.Parameter(torch.Tensor([1, 0]).to(self.device))
@@ -376,7 +393,7 @@ class Escher:
         if self.args.NO_DEFORMATION:
             self.optimizer = torch.optim.Adam(
                 [
-                    {"params": self.color_parameters, "lr": self.args.LR_COLOR},
+                    *self.texture_param_groups(),
                 ],
                 lr=self.args.LR,
             )
@@ -387,11 +404,59 @@ class Escher:
                     {"params": self.global_map.theta1, "lr": self.args.LR / 20},
                     {"params": self.global_map.theta2, "lr": self.args.LR / 20},
                     {"params": self.global_map.singular_value, "lr": self.args.LR / 40},
-                    {"params": self.color_parameters, "lr": self.args.LR_COLOR},
+                    *self.texture_param_groups(),
                 ],
                 lr=self.args.LR,
             )
             self.init_scheduler()
+
+    def tiling_color_strategy(self):
+        # The tiling render tints every copy of a grey tile with its own colour; a colour texture is shown as is.
+        if self.args.get("TEXTURE_PARAM", "rgb") == "lumchroma" or not self.args.BW:
+            return "ALREADY_HAS_COLOR"
+        return "PERIODIC"
+
+    def texture_param_groups(self):
+        groups = [{"params": self.color_parameters, "lr": self.args.LR_COLOR}]
+        if self.chroma_parameters is not None:
+            groups.append({"params": self.chroma_parameters, "lr": self.args.LR_CHROMA})
+        return groups
+
+    def build_texture(self, iter):
+        """Texture map (1, H, W, 3) in [0,1] (before the optional sigmoid / HSV of the original code)."""
+        if self.args.get("TEXTURE_PARAM", "rgb") == "lumchroma":
+            Y = self.color_parameters[:, :, :, :1]
+            if iter < self.args.COLOR_FROM_STEP:
+                return torch.tile(Y, (1, 1, 1, 3))
+            c = self.args.CHROMA_MAX * torch.tanh(self.chroma_parameters)
+            c = F.interpolate(c.permute(0, 3, 1, 2), size=Y.shape[1:3], mode="bilinear", align_corners=False)
+            c = c.permute(0, 2, 3, 1)
+            cb, cr = c[..., :1], c[..., 1:]
+            # full-range YCbCr (BT.601) -> RGB: the chroma does not change the luminance Y
+            rgb = torch.cat([Y + 1.402 * cr, Y - 0.344136 * cb - 0.714136 * cr, Y + 1.772 * cb], dim=-1)
+            return rgb.clamp(0, 1)
+        if self.args.BW:
+            return torch.tile(self.color_parameters[:, :, :, :1], (1, 1, 1, 3))
+        return self.color_parameters
+
+    def init_from_pkl(self):
+        """Load geometry and texture of a finished run (results.pkl) for a texture-only colorisation."""
+        with open(self.args.INIT_FROM_PKL, "rb") as f:
+            data = pickle.load(f)
+        T = np.asarray(data["T"])
+        assert T.shape == self.faces_npy.shape and (T == self.faces_npy).all(), "INIT_FROM_PKL: different mesh"
+        V = torch.as_tensor(np.asarray(data["V"])).to(self.device).float()
+        global_A = torch.as_tensor(np.asarray(data["R"])).to(self.device).float()
+        mapped = GlobalDeformation.map(V, global_A)
+        w_solver_input = data["w_solver_input"]
+        if torch.is_tensor(w_solver_input):
+            w_solver_input = w_solver_input.detach().to(self.device)
+        tex = torch.as_tensor(np.asarray(data["texture"])).float()  # (3, H, W)
+        tex = F.interpolate(tex[None], size=self.color_parameters.shape[1:3], mode="bilinear", align_corners=False)
+        with torch.no_grad():
+            self.color_parameters.data.copy_(tex.permute(0, 2, 3, 1).clamp(0, 1).to(self.device))
+        print(f"Initialised geometry and texture from {self.args.INIT_FROM_PKL}")
+        return mapped, V, global_A, w_solver_input
 
     def init_scheduler(self, remaining_steps=None):
         if remaining_steps is None:
@@ -494,6 +559,7 @@ class Escher:
             "theta2": to_cpu(self.global_map.theta2),
             "singular_value": to_cpu(self.global_map.singular_value),
             "color_parameters": to_cpu(self.color_parameters),
+            "chroma_parameters": to_cpu(self.chroma_parameters) if self.chroma_parameters is not None else None,
             "uv": to_cpu(self.uv),
             "optimizer": self.optimizer.state_dict(),
             "scheduler": self.scheduler.state_dict() if hasattr(self, "scheduler") else None,
@@ -529,12 +595,14 @@ class Escher:
             ("color_parameters", self.color_parameters),
         ]:
             param.data.copy_(state[name].to(param.device))
+        if self.chroma_parameters is not None and state.get("chroma_parameters") is not None:
+            self.chroma_parameters.data.copy_(state["chroma_parameters"].to(self.device))
         if torch.is_tensor(state["uv"]):
             self.uv = state["uv"].to(self.device)
 
         # Past the texture-only switch, the optimizer only holds the texture: rebuild it that way first.
         if next_iter > self.args.ONLY_TEXTURE_FROM_THIS_POINT:
-            self.optimizer = torch.optim.Adam([{"params": self.color_parameters, "lr": self.args.LR_COLOR}], lr=self.args.LR)
+            self.optimizer = torch.optim.Adam(self.texture_param_groups(), lr=self.args.LR)
             self.init_scheduler(remaining_steps=self.args.N_STEPS - self.args.ONLY_TEXTURE_FROM_THIS_POINT)
         self.optimizer.load_state_dict(state["optimizer"])
         if state["scheduler"] is not None and hasattr(self, "scheduler"):
@@ -561,6 +629,9 @@ class Escher:
             global_A = loop_state["global_A"]
             w_solver_input = loop_state["w_solver_input"]
 
+        elif self.args.get("INIT_FROM_PKL", ""):
+            mapped, mapped_noglobaltransform, global_A, w_solver_input = self.init_from_pkl()
+
         # output pbar to stdout
         pbar = tqdm(total=self.args.N_STEPS, initial=start_iter, desc="steps", position=0)
 
@@ -569,17 +640,17 @@ class Escher:
             if iter == self.args.ONLY_TEXTURE_FROM_THIS_POINT:
                 self.optimizer = torch.optim.Adam(
                     [
-                        {"params": self.color_parameters, "lr": self.args.LR_COLOR},
+                        *self.texture_param_groups(),
                     ],
                     lr=self.args.LR,
                 )
                 self.init_scheduler(remaining_steps=self.args.N_STEPS - iter)
                 mapped = mapped.clone().detach().requires_grad_(False)
 
-            if iter < self.args.ONLY_TEXTURE_FROM_THIS_POINT:
-                if self.args.CLAMP_TEXTURE:
-                    self.color_parameters.data = self.color_parameters.data.clip(0, 1)
+            if self.args.CLAMP_TEXTURE:
+                self.color_parameters.data = self.color_parameters.data.clip(0, 1)
 
+            if iter < self.args.ONLY_TEXTURE_FROM_THIS_POINT:
                 self.optimizer.zero_grad()
                 # weights are positive and smaller than 1
                 if self.args.SIGMOID_WEIGHTS:
@@ -643,10 +714,7 @@ class Escher:
             else:
                 self.optimizer.zero_grad()
 
-            if self.args.BW:
-                texture = torch.tile(self.color_parameters[:, :, :, :1], (1, 1, 1, 3))
-            else:
-                texture = self.color_parameters
+            texture = self.build_texture(iter)
 
             if self.args.CLAMP_TEXTURE:
                 pass
@@ -674,6 +742,8 @@ class Escher:
             )
             drop = drop.astype("bool")
             drop[0] = False  # Small hack for visualization purposes
+            if iter >= self.args.ONLY_TEXTURE_FROM_THIS_POINT and self.args.get("NO_TEXTURE_DROP_WHEN_FROZEN", False):
+                drop[:] = False
             texture_batched = texture.repeat(self.args.IMAGE_BATCH_SIZE, 1, 1, 1).contiguous()
             texture_batched[drop] = (
                 texture_batched[drop] * 0 + torch.rand(self.args.IMAGE_BATCH_SIZE, 1, 1, 1, device=texture.device)[drop]
@@ -696,8 +766,26 @@ class Escher:
             if self.args.USE_TARGET_IMAGE:
                 loss = torch.sum((rendered_img.squeeze()[:, :, : self.num_channels] - self.target_image) ** 2)
             else:
+                extra = {}
+                if self.args.GUIDANCE == "SD":
+                    color_phase = iter >= self.args.get("COLOR_FROM_STEP", 0)
+                    loss_type = self.args.get("LOSS", "sds")
+                    gscale = None  # None = config guidance scale, original code path for sds
+                    if color_phase and self.args.get("LOSS_COLOR", None) is not None:
+                        loss_type = self.args.LOSS_COLOR
+                    if color_phase and self.args.get("GUIDANCE_SCALE_COLOR", None) is not None:
+                        gscale = float(self.args.GUIDANCE_SCALE_COLOR)
+                    extra = dict(
+                        loss_type=loss_type,
+                        guidance_scale=gscale,
+                        src_embeddings=self.src_embeds.get(loss_type),
+                        apg_eta=float(self.args.get("APG_ETA", 0.0)),
+                        apg_norm_threshold=float(self.args.get("APG_NORM_THRESHOLD", 0.0)),
+                    )
+                    if iter == start_iter or iter == self.args.get("COLOR_FROM_STEP", 0):
+                        print(f"iter {iter}: loss={loss_type}, guidance_scale={gscale or self.args.GUIDANCE_SCALE}")
                 loss, t = self.guidance_model.train_step(
-                    rgb=rendered_img[:, :, :, : self.num_channels].contiguous(), text_embeddings=self.text_embeds
+                    rgb=rendered_img[:, :, :, : self.num_channels].contiguous(), text_embeddings=self.text_embeds, **extra
                 )
             loss = loss + self.args.W_REGULARIZATION * torch.sum(self.W**2)
             if len(self.args.PROMPT) > 1:
@@ -806,7 +894,7 @@ class Escher:
                     os.path.join(self.args.OUTPUT_DIR, f"tile.png"),
                 ],
                 grid_sizes=[5],
-                color_strategy="PERIODIC",
+                color_strategy=self.tiling_color_strategy(),
                 make_video=True if save_anyway else False,
                 num_labels=len(self.args.PROMPT),
                 faces_split=self.faces_split,
@@ -827,7 +915,7 @@ class Escher:
                     os.path.join(self.args.OUTPUT_DIR, f"tile.png"),
                 ],
                 grid_sizes=[8, 20, 50, 100],
-                color_strategy="PERIODIC",
+                color_strategy=self.tiling_color_strategy(),
                 make_video=False,
                 num_labels=len(self.args.PROMPT),
                 faces_split=self.faces_split,
@@ -848,7 +936,7 @@ class Escher:
                         os.path.join(self.args.OUTPUT_DIR, f"tile.png"),
                     ],
                     grid_sizes=[15],
-                    color_strategy="PERIODIC",
+                    color_strategy=self.tiling_color_strategy(),
                     make_video=False,
                     num_labels=len(self.args.PROMPT),
                     faces_split=self.faces_split,

@@ -251,6 +251,81 @@ class StableDiffusion(nn.Module):
         grad = w * (noise_pred - noise)
         return grad
 
+    def compute_grad_variant(
+        self,
+        latents: Float[Tensor, "B 4 64 64"],
+        text_embeddings: Float[Tensor, "BB 77 768"],
+        t: Int[Tensor, "B"],
+        loss_type: str,
+        guidance_scale: float,
+        src_embeddings=None,
+        apg_eta: float = 0.0,
+        apg_norm_threshold: float = 0.0,
+    ):
+        """Score-distillation variants for colour (see the "Colour" section of README.md).
+
+        text_embeddings is [prompt x B | negative/uncond x B]; src_embeddings is [source prompt x B].
+        All variants keep the SDS weighting w(t) = 1 - alpha_bar_t and return d(loss)/d(latents).
+          sds    : w (eps_c + s (eps_c - eps_u) - eps)                     (same as compute_grad_sds)
+          csd    : w s (eps_c - eps_u)                                     (Yu et al. 2023, no noise term)
+          nfsd   : w (delta_D + s (eps_c - eps_u)),
+                   delta_D = eps_u if t < 200 else eps_u - eps_src         (Katzir et al., ICLR 2024)
+          bridge : w s (eps_c - eps_src)                                   (McAllister et al. 2024; with a shared
+                   uncond branch, CFG(tgt) - CFG(src) = s (eps_c - eps_src))
+          apg    : SDS where the CFG update is applied in x0 space without its component parallel to the
+                   conditional prediction D_c (Sadat et al. 2024, eta = 0)
+        """
+        s = guidance_scale
+        with torch.no_grad():
+            noise = torch.randn_like(latents)
+            latents_noisy = self.scheduler.add_noise(latents, noise, t)
+            if loss_type in ("nfsd", "bridge"):
+                assert src_embeddings is not None, f"{loss_type} needs src_embeddings"
+                embeds = torch.cat([text_embeddings, src_embeddings], dim=0)
+                n = 3
+            else:
+                embeds = text_embeddings
+                n = 2
+            noise_pred = self.forward_unet(
+                torch.cat([latents_noisy] * n, dim=0),
+                torch.cat([t] * n),
+                encoder_hidden_states=embeds,
+            )
+            chunks = noise_pred.chunk(n)
+            eps_c, eps_u = chunks[0], chunks[1]
+            alpha = self.alphas[t].view(-1, 1, 1, 1).to(latents.dtype)
+            w = 1 - alpha
+
+            if loss_type == "sds":
+                grad = w * (eps_c + s * (eps_c - eps_u) - noise)
+            elif loss_type == "csd":
+                grad = w * s * (eps_c - eps_u)
+            elif loss_type == "nfsd":
+                eps_src = chunks[2]
+                small_t = (t < 200).view(-1, 1, 1, 1)
+                delta_d = torch.where(small_t, eps_u, eps_u - eps_src)
+                grad = w * (delta_d + s * (eps_c - eps_u))
+            elif loss_type == "bridge":
+                eps_src = chunks[2]
+                grad = w * s * (eps_c - eps_src)
+            elif loss_type == "apg":
+                sa, s1a = alpha.sqrt(), (1 - alpha).sqrt()
+                d_c = (latents_noisy - s1a * eps_c) / sa
+                d_u = (latents_noisy - s1a * eps_u) / sa
+                diff = (d_c - d_u).flatten(1)
+                if apg_norm_threshold > 0:
+                    norm = diff.norm(dim=1, keepdim=True)
+                    diff = diff * torch.clamp(apg_norm_threshold / (norm + 1e-8), max=1.0)
+                v = d_c.flatten(1)
+                par = (diff * v).sum(1, keepdim=True) / (v * v).sum(1, keepdim=True).clamp_min(1e-8) * v
+                orth = diff - par
+                d_hat = d_c + s * (orth + apg_eta * par).view_as(d_c)
+                eps_hat = (latents_noisy - sa * d_hat) / s1a
+                grad = w * (eps_hat - noise)
+            else:
+                raise ValueError(f"Unknown loss_type {loss_type}")
+        return grad
+
     def compute_grad_sjc(
         self,
         latents: Float[Tensor, "B 4 64 64"],
@@ -294,6 +369,11 @@ class StableDiffusion(nn.Module):
         rgb: Float[Tensor, "B H W C"],
         text_embeddings: Float[Tensor, "BB 77 768"],
         rgb_as_latents=False,
+        loss_type: str = "sds",
+        guidance_scale: Optional[float] = None,
+        src_embeddings=None,
+        apg_eta: float = 0.0,
+        apg_norm_threshold: float = 0.0,
     ):
         batch_size = rgb.shape[0]
 
@@ -317,8 +397,19 @@ class StableDiffusion(nn.Module):
 
         if self.cfg.use_sjc:
             grad = self.compute_grad_sjc(latents, text_embeddings, t)
-        else:
+        elif loss_type == "sds" and guidance_scale is None:
             grad = self.compute_grad_sds(latents, text_embeddings, t)
+        else:
+            grad = self.compute_grad_variant(
+                latents,
+                text_embeddings,
+                t,
+                loss_type,
+                self.cfg.guidance_scale if guidance_scale is None else guidance_scale,
+                src_embeddings=src_embeddings,
+                apg_eta=apg_eta,
+                apg_norm_threshold=apg_norm_threshold,
+            )
 
         grad = torch.nan_to_num(grad)
         # clip grad for stable training?
