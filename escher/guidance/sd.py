@@ -51,7 +51,7 @@ def C(value: Any, epoch: int, global_step: int) -> float:
 @dataclass
 class Config:
     textual_inversion: str = ""
-    pretrained_model_name_or_path: str = "stabilityai/stable-diffusion-2-1-base"
+    pretrained_model_name_or_path: str = "sd2-community/stable-diffusion-2-1-base"
     enable_memory_efficient_attention: bool = False
     enable_sequential_cpu_offload: bool = False
     enable_attention_slicing: bool = False

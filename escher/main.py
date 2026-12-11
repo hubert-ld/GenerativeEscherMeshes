@@ -1,5 +1,7 @@
 import os
 import pickle
+import random
+import sys
 import time
 
 import igl
@@ -69,6 +71,13 @@ class Escher:
         conf_file = cli_conf.get("CONF_FILE", "configs/base.yaml")
         base_conf = OmegaConf.load(PATH / f"{conf_file}")
         args = OmegaConf.merge(base_conf, cli_conf)
+
+        # A finished run leaves a DONE file: relaunching the same command is then a no-op.
+        done_flag = os.path.join(args.OUTPUT_DIR, "DONE")
+        if os.path.exists(done_flag):
+            print(f"Run already finished ({done_flag} exists), nothing to do.")
+            sys.exit(0)
+
         seed_everything(args.SEED)
 
         os.makedirs(args.OUTPUT_DIR, exist_ok=True)
@@ -137,7 +146,10 @@ class Escher:
             # ================== Init Stable Diffusion ===========================
             textual_inversion_path = ""
             if self.args.TEXTUAL_INVERSION:
-                textual_inversion_path = "/home/groueix/GenerativeEscherPatterns/diffusers/examples/textual_inversion/textual_inversion_cat/learned_embeds.safetensors"
+                textual_inversion_path = self.args.get("TEXTUAL_INVERSION_PATH", "")
+                assert os.path.exists(textual_inversion_path), (
+                    f"TEXTUAL_INVERSION=True but TEXTUAL_INVERSION_PATH does not exist: {textual_inversion_path!r}"
+                )
 
             config = sd.Config(
                 pretrained_model_name_or_path = self.args.PRETRAINED_MODEL_NAME_OR_PATH,
@@ -467,12 +479,93 @@ class Escher:
                 )
         return rendered_img
 
+    # ================== Checkpointing (resume an interrupted run) ===========================
+    def checkpoint_path(self):
+        return os.path.join(self.args.OUTPUT_DIR, "checkpoint.pt")
+
+    def save_checkpoint(self, next_iter, loop_state):
+        def to_cpu(v):
+            return v.detach().cpu() if torch.is_tensor(v) else v
+
+        state = {
+            "next_iter": next_iter,
+            "W": to_cpu(self.W),
+            "theta1": to_cpu(self.global_map.theta1),
+            "theta2": to_cpu(self.global_map.theta2),
+            "singular_value": to_cpu(self.global_map.singular_value),
+            "color_parameters": to_cpu(self.color_parameters),
+            "uv": to_cpu(self.uv),
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": self.scheduler.state_dict() if hasattr(self, "scheduler") else None,
+            "area_loss_vals": list(self.area_loss.vals) if hasattr(self, "area_loss") else None,
+            "loop_state": {k: to_cpu(v) for k, v in loop_state.items()},
+            "rng": {
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all(),
+                "numpy": np.random.get_state(),
+                "python": random.getstate(),
+            },
+            "config": OmegaConf.to_container(self.args),
+        }
+        # Write to a temp file then rename, so an interruption mid-write never corrupts the checkpoint.
+        tmp = self.checkpoint_path() + ".tmp"
+        torch.save(state, tmp)
+        os.replace(tmp, self.checkpoint_path())
+
+    def load_checkpoint(self):
+        state = torch.load(self.checkpoint_path(), map_location="cpu", weights_only=False)
+        next_iter = state["next_iter"]
+
+        changed = [k for k, v in OmegaConf.to_container(self.args).items() if state["config"].get(k) != v]
+        if changed:
+            print(f"WARNING: resuming with a config that differs from the checkpoint on: {changed}")
+
+        # Copy into the existing Parameters: the optimizer holds references to these exact objects.
+        for name, param in [
+            ("W", self.W),
+            ("theta1", self.global_map.theta1),
+            ("theta2", self.global_map.theta2),
+            ("singular_value", self.global_map.singular_value),
+            ("color_parameters", self.color_parameters),
+        ]:
+            param.data.copy_(state[name].to(param.device))
+        if torch.is_tensor(state["uv"]):
+            self.uv = state["uv"].to(self.device)
+
+        # Past the texture-only switch, the optimizer only holds the texture: rebuild it that way first.
+        if next_iter > self.args.ONLY_TEXTURE_FROM_THIS_POINT:
+            self.optimizer = torch.optim.Adam([{"params": self.color_parameters, "lr": self.args.LR_COLOR}], lr=self.args.LR)
+            self.init_scheduler(remaining_steps=self.args.N_STEPS - self.args.ONLY_TEXTURE_FROM_THIS_POINT)
+        self.optimizer.load_state_dict(state["optimizer"])
+        if state["scheduler"] is not None and hasattr(self, "scheduler"):
+            self.scheduler.load_state_dict(state["scheduler"])
+        if state["area_loss_vals"] is not None and hasattr(self, "area_loss"):
+            self.area_loss.vals = state["area_loss_vals"]
+
+        torch.set_rng_state(state["rng"]["torch"])
+        torch.cuda.set_rng_state_all(state["rng"]["cuda"])
+        np.random.set_state(state["rng"]["numpy"])
+        random.setstate(state["rng"]["python"])
+
+        loop_state = {k: (v.to(self.device) if torch.is_tensor(v) else v) for k, v in state["loop_state"].items()}
+        print(f"Resuming from checkpoint at iteration {next_iter}/{self.args.N_STEPS}")
+        return next_iter, loop_state
+
     def run(self):
+        start_iter = 0
+        checkpoint_freq = self.args.get("CHECKPOINT_FREQ", 200) or 0
+        if os.path.exists(self.checkpoint_path()):
+            start_iter, loop_state = self.load_checkpoint()
+            mapped = loop_state["mapped"]
+            mapped_noglobaltransform = loop_state["mapped_noglobaltransform"]
+            global_A = loop_state["global_A"]
+            w_solver_input = loop_state["w_solver_input"]
+
         # output pbar to stdout
-        pbar = tqdm(total=self.args.N_STEPS, desc="steps", position=0)
+        pbar = tqdm(total=self.args.N_STEPS, initial=start_iter, desc="steps", position=0)
 
         # ================== Main training loop ===========================
-        for iter in range(self.args.N_STEPS):
+        for iter in range(start_iter, self.args.N_STEPS):
             if iter == self.args.ONLY_TEXTURE_FROM_THIS_POINT:
                 self.optimizer = torch.optim.Adam(
                     [
@@ -632,6 +725,20 @@ class Escher:
                 normalized_points = mapped_noglobaltransform - mapped_noglobaltransform.min()
                 self.uv = uv = (normalized_points / normalized_points.max()).unsqueeze(0).detach()
 
+            # Never checkpoint after the last iteration: a resumed run must run at least one iteration,
+            # because the final visualizer below needs the textures and renders the loop produces.
+            next_iter = iter + 1
+            if checkpoint_freq > 0 and next_iter % checkpoint_freq == 0 and next_iter < self.args.N_STEPS:
+                self.save_checkpoint(
+                    next_iter,
+                    {
+                        "mapped": mapped,
+                        "mapped_noglobaltransform": mapped_noglobaltransform,
+                        "global_A": global_A,
+                        "w_solver_input": w_solver_input,
+                    },
+                )
+
         # Save final assets
         self.visualizer(
             iter,
@@ -644,6 +751,12 @@ class Escher:
             save_anyway=True,
             make_videos=True,
         )
+
+        # Mark the run as finished; the checkpoint is no longer needed.
+        with open(os.path.join(self.args.OUTPUT_DIR, "DONE"), "w") as f:
+            f.write(f"finished {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        if os.path.exists(self.checkpoint_path()):
+            os.remove(self.checkpoint_path())
 
     def visualizer(
         self,

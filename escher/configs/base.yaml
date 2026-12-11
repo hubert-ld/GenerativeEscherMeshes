@@ -27,8 +27,10 @@ RENDERER_IMAGE_DIM : 512 #working was 64
 RANDOM_BACKGROUND : True # if true, uses a random background for the rendered image
 VISUALIZATION_FREQ : 200
 TILING_RENDER_FREQ : 200
+CHECKPOINT_FREQ : 200 # save a checkpoint every N steps so an interrupted run resumes on relaunch (0 disables)
 TEXTUAL_INVERSION : False # Use textual inversion
-PRETRAINED_MODEL_NAME_OR_PATH : "stabilityai/stable-diffusion-2-1-base"
+TEXTUAL_INVERSION_PATH : "" # learned_embeds.safetensors produced by escher/train_textual_inversion.py; use its token (e.g. "<my-photo>") in PROMPT
+PRETRAINED_MODEL_NAME_OR_PATH : "sd2-community/stable-diffusion-2-1-base"
 GUIDANCE : "SD" # "IF" or "SD" for DeepFloyd and Stable-Diffusion.
 GUIDANCE_SCALE : 100 #Parameter-free guidance parameter. High values (100) trade diversity for quality.
 ###optimization params
