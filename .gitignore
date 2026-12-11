@@ -20,5 +20,23 @@ cat.png
 *zip
 *data_dreambooth
 __MACOSX
+
+# Added in this fork: run outputs, weights and local environments
+out/
+runs/
 photos/
 textual_inversion/
+checkpoint.pt
+checkpoint.pt.tmp
+DONE
+FAILED
+*.pt
+*.ckpt
+*.safetensors
+*.bin
+*.log
+*.egg-info/
+.venv/
+.env
+# README figures are versioned despite the *png rule above
+!docs/figures/*.png
