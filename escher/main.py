@@ -1,3 +1,4 @@
+import json
 import os
 import pickle
 import random
@@ -27,6 +28,9 @@ from escher.misc.color_conversion import hsv2rgb_torch
 from escher.geometry.get_base_mesh import get_2d_square_mesh, get_hexagonal_mesh
 from escher.geometry.vertex_augmentation import vertex_augmentation
 from escher.geometry.equal_area_loss import EqualAreaLoss
+from escher.geometry.zoom import zoom_views
+from escher.geometry.rebake import rebake_texture, triangle_stretch, isotropic_uv
+from escher.geometry import remesh as remesh_lib
 from escher.rendering.render_mesh_from_path import render_from_path
 from escher.rendering.render_tiling_core import render_tiling
 from escher.rendering.render_mesh_matplotlib import render_mesh_matplotlib
@@ -64,6 +68,17 @@ start_time = time.time()
 PATH = Path(__file__).parent.absolute()
 
 
+def check_zoom_args(args):
+    """Validate the zoomed-views options (escher/geometry/zoom.py)."""
+    if not args.get("ZOOM_VIEWS", 0):
+        return
+    assert 0 < args.ZOOM_VIEWS < args.IMAGE_BATCH_SIZE, "ZOOM_VIEWS must leave at least one full view"
+    prompts = [args.PROMPT] if isinstance(args.PROMPT, str) else list(args.PROMPT)
+    assert len(prompts) == 1, "ZOOM_VIEWS supports a single prompt"
+    assert not args.get("USE_TARGET_IMAGE", False), "ZOOM_VIEWS is for the diffusion guidance"
+    assert len(args.ZOOM_RANGE) == 2 and 1 <= args.ZOOM_RANGE[0] <= args.ZOOM_RANGE[1], "ZOOM_RANGE = [min, max] >= 1"
+
+
 class Escher:
     def __init__(self) -> None:
         # args = parser.parse_args()
@@ -76,6 +91,23 @@ class Escher:
             args.ONLY_TEXTURE_FROM_THIS_POINT = 0
         if args.get("TEXTURE_PARAM", "rgb") == "lumchroma":
             assert args.CLAMP_TEXTURE and args.OPTIMISE_TEXTURE_MAP and not args.USE_HSV, "lumchroma needs a clipped texture map"
+        if args.get("REBAKE_AT_FREEZE", False) or args.get("REBAKE_STRETCH", 0):
+            # Re-parametrise the texture on the tile (uniform texel density), see escher/geometry/rebake.py.
+            assert args.OPTIMISE_TEXTURE_MAP and not args.SYMMETRY_EXPERIMENT, "rebake needs a texture map"
+            assert args.UV == "FIXED", "rebake replaces the fixed UVs"
+            if args.get("INIT_FROM_PKL", "") and not args.get("TEXTURE_RES", None):
+                # colorisation: the texture is rebaked before the first step, at its final resolution
+                args.TEXTURE_RES = args.get("REBAKE_RES", None) or 2048
+        check_zoom_args(args)
+        if args.get("REMESH_AT", None):
+            # Coarse-to-fine remeshing of the tile, see escher/geometry/remesh.py.
+            assert len(args.REMESH_AT) == len(args.REMESH_RES), "REMESH_AT and REMESH_RES must have the same length"
+            assert not args.get("INIT_FROM_PKL", ""), "REMESH_AT is for full runs (the geometry is frozen with INIT_FROM_PKL)"
+            assert "Hexagon" not in args.TILING_TYPE and not args.SYMMETRY_EXPERIMENT, "REMESH_AT needs the square mesh"
+            assert all(r % 2 == 0 for r in args.REMESH_RES), "mesh resolutions must be even"
+            assert all(0 < a < args.ONLY_TEXTURE_FROM_THIS_POINT for a in args.REMESH_AT), "remesh before the geometry freeze"
+            if max(args.REMESH_RES) > 60 and not args.get("SPARSE_SOLVER", False):
+                print("WARNING: REMESH_RES > 60 with the dense KKT solver is very slow, set SPARSE_SOLVER=True")
 
         # A finished run leaves a DONE file: relaunching the same command is then a no-op.
         done_flag = os.path.join(args.OUTPUT_DIR, "DONE")
@@ -217,6 +249,16 @@ class Escher:
                 self.text_embeds = torch.cat(positive_embedding + negative_embedding)
                 self.batch_size_per_prompt = batch_size_per_prompt
 
+            # Zoomed views (last ZOOM_VIEWS slots of the batch) may use their own prompt, e.g. "close-up detail of ..."
+            self.text_embeds_zoom = self.text_embeds
+            n_zoom = int(self.args.get("ZOOM_VIEWS", 0) or 0)
+            if n_zoom and self.args.get("ZOOM_PROMPT", None):
+                zoom_embedding = self.guidance_model.get_text_embeds(self.args.ZOOM_PROMPT)
+                Bz = self.args.IMAGE_BATCH_SIZE
+                self.text_embeds_zoom = torch.cat(
+                    prompt_embedding * (Bz - n_zoom) + [zoom_embedding] * n_zoom + [negative_embedding] * Bz
+                )
+
             B = self.args.IMAGE_BATCH_SIZE
             self.src_embeds = {
                 "nfsd": torch.cat([self.guidance_model.get_text_embeds(self.args.get("SRC_PROMPT_NFSD", ""))] * B),
@@ -299,15 +341,18 @@ class Escher:
             print("You provided : ", self.args.TILING_TYPE)
             raise Exception("unknown tiling type")
 
-    def init_mesh_and_solver(self):
+    def init_mesh_and_solver(self, resolution=None):
         # ============== generate a 2D mesh of a square =======================
-        assert self.args.MESH_RESOLUTION % 2 == 0, "mesh resolution must be even for some wallpaper groups"
+        # resolution: None = MESH_RESOLUTION; another value when remeshing (the global map is then kept)
+        resolution = resolution or self.args.MESH_RESOLUTION
+        self.mesh_resolution = resolution
+        assert resolution % 2 == 0, "mesh resolution must be even for some wallpaper groups"
         assert (np.sqrt(len(self.args.PROMPT)) % 1 == 0) or len(
             self.args.PROMPT
         ) == 2, "number of prompts must be a square number, or 2"
 
         points, faces_npy, faces_split, mask = get_2d_square_mesh(
-            self.args.MESH_RESOLUTION, num_labels=len(self.args.PROMPT)
+            resolution, num_labels=len(self.args.PROMPT)
         )
         if "Hexagon" in self.args.TILING_TYPE:
             # Overwrite with hexagon
@@ -345,7 +390,7 @@ class Escher:
         constraint_data = self.constraints_from_args(points, sides)
 
         # the solver itself
-        solver = OTESolver.OTESolver(edge_pairs, points, constraint_data)
+        solver = OTESolver.OTESolver(edge_pairs, points, constraint_data, sparse=self.args.get("SPARSE_SOLVER", False))
         W = torch.nn.Parameter(torch.randn((edge_pairs.shape[0], 1)))
         self.faces_split = [
             torch.from_numpy(faces_split_).to(self.device).type(torch.int32) for faces_split_ in faces_split
@@ -358,9 +403,10 @@ class Escher:
         self.faces_npy = faces_npy
         self.constraint_data = constraint_data
         # self.ROTATION_MATRIX = ROTATION_MATRIX
-        self.global_map = GlobalDeformation.GlobalDeformation(
-            constraint_data.get_horizontal_symmetry_orientation(), device=self.device
-        )
+        if not hasattr(self, "global_map"):
+            self.global_map = GlobalDeformation.GlobalDeformation(
+                constraint_data.get_horizontal_symmetry_orientation(), device=self.device
+            )
         # self.global_map.to(self.device)
         self.solver = solver
         self.W = W
@@ -373,7 +419,7 @@ class Escher:
         self.num_channels = 3
 
         if self.args.OPTIMISE_TEXTURE_MAP:
-            texture_map_resolution = max(1024, 512 * len(self.args.PROMPT))
+            texture_map_resolution = self.args.get("TEXTURE_RES", None) or max(1024, 512 * len(self.args.PROMPT))
             self.color_parameters = torch.nn.Parameter(
                 torch.rand(1, texture_map_resolution, texture_map_resolution, self.num_channels).to(self.device)
             )
@@ -444,6 +490,10 @@ class Escher:
         with open(self.args.INIT_FROM_PKL, "rb") as f:
             data = pickle.load(f)
         T = np.asarray(data["T"])
+        n_side = int(round(np.sqrt(len(np.asarray(data["V"])))))
+        if T.shape != self.faces_npy.shape and n_side**2 == len(np.asarray(data["V"])) and "Hexagon" not in self.args.TILING_TYPE:
+            # the run was remeshed (REMESH_AT): rebuild the mesh at its final resolution
+            self.init_mesh_and_solver(n_side)
         assert T.shape == self.faces_npy.shape and (T == self.faces_npy).all(), "INIT_FROM_PKL: different mesh"
         V = torch.as_tensor(np.asarray(data["V"])).to(self.device).float()
         global_A = torch.as_tensor(np.asarray(data["R"])).to(self.device).float()
@@ -452,23 +502,131 @@ class Escher:
         if torch.is_tensor(w_solver_input):
             w_solver_input = w_solver_input.detach().to(self.device)
         tex = torch.as_tensor(np.asarray(data["texture"])).float()  # (3, H, W)
+        if self.args.get("REBAKE_AT_FREEZE", False):
+            self.rebake_from_pkl(data, tex, mapped)
+            print(f"Initialised geometry from {self.args.INIT_FROM_PKL}, texture rebaked on the frozen tile")
+            return mapped, V, global_A, w_solver_input
         tex = F.interpolate(tex[None], size=self.color_parameters.shape[1:3], mode="bilinear", align_corners=False)
         with torch.no_grad():
             self.color_parameters.data.copy_(tex.permute(0, 2, 3, 1).clamp(0, 1).to(self.device))
         print(f"Initialised geometry and texture from {self.args.INIT_FROM_PKL}")
         return mapped, V, global_A, w_solver_input
 
+    def rebake_from_pkl(self, data, tex, mapped):
+        """New UVs proportional to the frozen tile (as rendered, i.e. after the global affine map) and the
+        texture of the finished run resampled onto them. Mesh, constraints and weights are unchanged."""
+        old_uv = np.asarray(data["UV"], dtype=np.float64)
+        faces = self.faces_npy
+        res = self.color_parameters.shape[1]
+        positions = mapped.detach().cpu().numpy()[:, :2]
+        new_tex, new_uv, coverage = rebake_texture(
+            tex.permute(1, 2, 0)[None],  # (1, H, W, 3)
+            old_uv,
+            faces,
+            positions,
+            res,
+            margin=self.args.get("REBAKE_MARGIN", 0.02),
+        )
+        with torch.no_grad():
+            self.color_parameters.data.copy_(new_tex.clamp(0, 1).to(self.device))
+        self.uv = new_uv.unsqueeze(0).to(self.device)
+
+        # Texel density before / after: tile length covered by one texel, per triangle.
+        # spread = max / min over triangles of the largest singular value (1 = uniform density).
+        stats = {"coverage": coverage, "texture_res_old": int(tex.shape[-1]), "texture_res_new": int(res)}
+        for name, uv, r in [("old", old_uv, tex.shape[-1]), ("new", new_uv.numpy(), res)]:
+            smax, smin, area = triangle_stretch(uv, positions, faces, r)
+            stats[name] = {
+                "tile_length_per_texel_median": float(np.median(smax)),
+                "tile_length_per_texel_p95": float(np.percentile(smax, 95)),
+                "tile_length_per_texel_max": float(smax.max()),
+                "density_spread_max_over_min": float(smax.max() / smax.min()),
+                "anisotropy_max": float((smax / smin).max()),
+            }
+        with open(os.path.join(self.args.OUTPUT_DIR, "rebake.json"), "w") as f:
+            json.dump(stats, f, indent=2)
+        print(f"Rebake: {stats}")
+
+    def swap_parameter(self, name, value):
+        """Replace the nn.Parameter self.<name> by a new one holding `value` (any shape), also inside the
+        optimizer, whose Adam moments for it are dropped. Other parameters keep their optimizer state."""
+        old = getattr(self, name)
+        new = torch.nn.Parameter(value.detach().to(device=old.device, dtype=old.dtype).clone())
+        if hasattr(self, "optimizer"):
+            for group in self.optimizer.param_groups:
+                group["params"] = [new if p is old else p for p in group["params"]]
+            self.optimizer.state.pop(old, None)
+        setattr(self, name, new)
+
+    def texel_blur(self, positions):
+        """How much blurrier than a uniform parametrisation the current UVs make the tile: area-weighted 95th
+        percentile over triangles of (tile length per texel) / (same for uniform UVs). 1 = uniform."""
+        uv = self.uv[0].detach().cpu().double().numpy()
+        P = positions.detach().cpu().double().numpy()[:, :2]
+        res = self.color_parameters.shape[1]
+        s_old, _, area = triangle_stretch(uv, P, self.faces_npy, res)
+        s_new, _, _ = triangle_stretch(isotropic_uv(P).numpy(), P, self.faces_npy, res)
+        ratio = s_old / s_new[0]
+        order = np.argsort(ratio)
+        cum = np.cumsum(area[order]) / area.sum()
+        return float(ratio[order][np.searchsorted(cum, 0.95)])
+
+    def rebake(self, positions, resolution=None, tag="rebake"):
+        """New UVs proportional to `positions` (the tile as rendered) and the texture parameters (luminance or
+        RGB map, and the chroma map) resampled onto them. Mesh, constraints and weights are unchanged."""
+        P = positions.detach().cpu().double().numpy()[:, :2]
+        old_uv = self.uv[0].detach().cpu().double().numpy()
+        res = resolution or self.color_parameters.shape[1]
+        blur_before = self.texel_blur(positions)
+        margin = self.args.get("REBAKE_MARGIN", 0.02)
+        new_color, new_uv, coverage = rebake_texture(self.color_parameters.data, old_uv, self.faces_npy, P, res, margin=margin)
+        self.swap_parameter("color_parameters", new_color)
+        if self.chroma_parameters is not None:
+            new_chroma, _, _ = rebake_texture(
+                self.chroma_parameters.data, old_uv, self.faces_npy, P, self.chroma_parameters.shape[1], margin=margin
+            )
+            self.swap_parameter("chroma_parameters", new_chroma)
+        self.uv = new_uv.unsqueeze(0).to(self.device)
+        self.rebake_count = getattr(self, "rebake_count", 0) + 1
+        stats = {"tag": tag, "blur_before": blur_before, "blur_after": self.texel_blur(positions),
+                 "coverage": coverage, "texture_res": int(res)}
+        with open(os.path.join(self.args.OUTPUT_DIR, "rebake.jsonl"), "a") as f:
+            f.write(json.dumps(stats) + "\n")
+        print(f"Rebake: {stats}")
+
+    def remesh(self, resolution, mapped_noglobaltransform):
+        """Coarse-to-fine: rebuild the square mesh at `resolution`, transfer shape and UVs, and fit new edge
+        weights so that the new Tutte embedding reproduces the current tile (escher/geometry/remesh.py)."""
+        t0 = time.time()
+        old_points, old_faces = self.points, self.faces_npy
+        old_uv = self.uv[0].detach().cpu().double().numpy()
+        target = mapped_noglobaltransform.detach().cpu().double().numpy()[:, :2]
+        old_W, old_res = self.W, self.mesh_resolution
+        self.init_mesh_and_solver(resolution)  # sets self.W to a fresh parameter, outside the optimizer
+        self.uv = torch.from_numpy(remesh_lib.transfer(old_points, old_faces, old_uv, self.points)).unsqueeze(0).to(self.device)
+        target_new = remesh_lib.transfer(old_points, old_faces, target, self.points)
+        W, info = remesh_lib.fit_weights(
+            self.solver, target_new, self.faces_npy, self.edge_pairs, self.args.W_RANGE,
+            sigmoid=self.args.SIGMOID_WEIGHTS, iters=self.args.get("REMESH_FIT_ITERS", 100),
+        )
+        self.W = old_W
+        self.swap_parameter("W", W.to(old_W.device))
+        info.update({"from": int(old_res), "to": int(resolution), "seconds": time.time() - t0})
+        with open(os.path.join(self.args.OUTPUT_DIR, "remesh.jsonl"), "a") as f:
+            f.write(json.dumps(info) + "\n")
+        print(f"Remesh: {info}")
+
     def init_scheduler(self, remaining_steps=None):
         if remaining_steps is None:
             remaining_steps = self.args.N_STEPS
         if self.args.SCHEDULER == "cosine":
-            self.scheduler = get_cosine_schedule_with_warmup(self.optimizer, 100, int(self.self.args.N_STEPS * 1.5))
+            self.scheduler = get_cosine_schedule_with_warmup(self.optimizer, 100, int(self.args.N_STEPS * 1.5))
         elif self.args.SCHEDULER == "linear":
-            self.scheduler = get_linear_schedule_with_warmup(self.optimizer, 100)
+            self.scheduler = get_linear_schedule_with_warmup(self.optimizer, 100, remaining_steps)
         elif self.args.SCHEDULER == "step":
             # Decrease LR by 10 at 80% of the steps
             self.scheduler = torch.optim.lr_scheduler.StepLR(
-                self.optimizer, remaining_steps - int(0.2 * remaining_steps), gamma=0.1, last_epoch=-1, verbose=False
+                self.optimizer, remaining_steps - int(0.2 * remaining_steps), gamma=0.1, last_epoch=-1
             )
         else:
             print(f"Scheduler should be either cosine, linear or step. You provided {self.args.SCHEDULER}")
@@ -486,7 +644,18 @@ class Escher:
         if len(self.args.PROMPT) > 1:
             self.area_loss = EqualAreaLoss()
 
-    def render(self, batch_vertices, colors_, texture_batched):
+    def zoom_setup(self, iter):
+        """Number of zoomed views at this step and the text embeddings to use (ZOOM_VIEWS from ZOOM_FROM_STEP)."""
+        n_zoom = int(self.args.get("ZOOM_VIEWS", 0) or 0)
+        start = self.args.get("ZOOM_FROM_STEP", None)
+        if start is None:
+            start = self.args.ONLY_TEXTURE_FROM_THIS_POINT
+        if n_zoom and iter >= start:
+            return n_zoom, getattr(self, "text_embeds_zoom", self.text_embeds)
+        return 0, self.text_embeds
+
+    def render(self, batch_vertices, colors_, texture_batched, n_zoom=0):
+        """n_zoom: the last n_zoom views are zoomed (escher/geometry/zoom.py) and are not cropped."""
         rendered_img = None
         if len(self.args.PROMPT) == 1:
 
@@ -536,7 +705,10 @@ class Escher:
             try:
                 from escher.rendering.crop_rendering import crop
 
-                rendered_img = crop(rendered_img)
+                if n_zoom:
+                    crop(rendered_img[: rendered_img.shape[0] - n_zoom])  # in place, the zoomed views are kept
+                else:
+                    rendered_img = crop(rendered_img)
             except:
                 print("Cropping failed")
                 torchvision.utils.save_image(
@@ -561,6 +733,8 @@ class Escher:
             "color_parameters": to_cpu(self.color_parameters),
             "chroma_parameters": to_cpu(self.chroma_parameters) if self.chroma_parameters is not None else None,
             "uv": to_cpu(self.uv),
+            "mesh_resolution": getattr(self, "mesh_resolution", self.args.MESH_RESOLUTION),
+            "rebake_count": getattr(self, "rebake_count", 0),
             "optimizer": self.optimizer.state_dict(),
             "scheduler": self.scheduler.state_dict() if hasattr(self, "scheduler") else None,
             "area_loss_vals": list(self.area_loss.vals) if hasattr(self, "area_loss") else None,
@@ -585,6 +759,19 @@ class Escher:
         changed = [k for k, v in OmegaConf.to_container(self.args).items() if state["config"].get(k) != v]
         if changed:
             print(f"WARNING: resuming with a config that differs from the checkpoint on: {changed}")
+
+        # A remeshed or rebaked run has other shapes than a fresh one: rebuild the mesh, and swap the
+        # parameters (inside the optimizer too) before copying the saved values into them.
+        res = state.get("mesh_resolution", self.args.MESH_RESOLUTION)
+        if res != self.mesh_resolution:
+            old_W = self.W
+            self.init_mesh_and_solver(res)
+            self.W = old_W
+        self.rebake_count = state.get("rebake_count", 0)
+        for name in ["W", "color_parameters", "chroma_parameters"]:
+            saved = state.get(name)
+            if saved is not None and getattr(self, name) is not None and getattr(self, name).shape != saved.shape:
+                self.swap_parameter(name, saved)
 
         # Copy into the existing Parameters: the optimizer holds references to these exact objects.
         for name, param in [
@@ -636,7 +823,18 @@ class Escher:
         pbar = tqdm(total=self.args.N_STEPS, initial=start_iter, desc="steps", position=0)
 
         # ================== Main training loop ===========================
+        remesh_at = dict(zip(self.args.get("REMESH_AT", None) or [], self.args.get("REMESH_RES", None) or []))
         for iter in range(start_iter, self.args.N_STEPS):
+            if iter in remesh_at and iter < self.args.ONLY_TEXTURE_FROM_THIS_POINT:
+                self.remesh(remesh_at[iter], mapped_noglobaltransform)
+            if (
+                iter == self.args.ONLY_TEXTURE_FROM_THIS_POINT
+                and self.args.get("REBAKE_AT_FREEZE", False)
+                and not self.args.get("INIT_FROM_PKL", "")
+                and iter > 0
+            ):
+                # rebake on the final shape, at the final texture resolution, before the texture-only phase
+                self.rebake(mapped, self.args.get("REBAKE_RES", None) or 2048, tag=f"freeze@{iter}")
             if iter == self.args.ONLY_TEXTURE_FROM_THIS_POINT:
                 self.optimizer = torch.optim.Adam(
                     [
@@ -759,8 +957,13 @@ class Escher:
                 IMAGE_BATCH_SIZE=self.args.IMAGE_BATCH_SIZE,
             )
 
+            # ================== Zoomed views (texture fine-tuning) ===========================
+            n_zoom, text_embeds = self.zoom_setup(iter)
+            if n_zoom:
+                batch_vertices, _ = zoom_views(batch_vertices, n_zoom, self.args.ZOOM_RANGE)
+
             # ================== Render the mesh ===========================
-            rendered_img = self.render(batch_vertices, colors_, texture_batched)
+            rendered_img = self.render(batch_vertices, colors_, texture_batched, n_zoom=n_zoom)
 
             # ================== Compute loss ===========================
             if self.args.USE_TARGET_IMAGE:
@@ -785,7 +988,7 @@ class Escher:
                     if iter == start_iter or iter == self.args.get("COLOR_FROM_STEP", 0):
                         print(f"iter {iter}: loss={loss_type}, guidance_scale={gscale or self.args.GUIDANCE_SCALE}")
                 loss, t = self.guidance_model.train_step(
-                    rgb=rendered_img[:, :, :, : self.num_channels].contiguous(), text_embeddings=self.text_embeds, **extra
+                    rgb=rendered_img[:, :, :, : self.num_channels].contiguous(), text_embeddings=text_embeds, **extra
                 )
             loss = loss + self.args.W_REGULARIZATION * torch.sum(self.W**2)
             if len(self.args.PROMPT) > 1:
@@ -801,6 +1004,18 @@ class Escher:
             loss.backward()
             self.optimizer.step()
             self.scheduler.step()
+
+            # Rebake while the geometry moves, when the fixed UVs have become too stretched
+            threshold = self.args.get("REBAKE_STRETCH", 0)
+            if (
+                threshold
+                and iter < self.args.ONLY_TEXTURE_FROM_THIS_POINT - 1
+                and (iter + 1) % self.args.VISUALIZATION_FREQ == 0
+                and getattr(self, "rebake_count", 0) < self.args.get("REBAKE_MAX", 2)
+            ):
+                blur = self.texel_blur(mapped)
+                if blur > threshold:
+                    self.rebake(mapped, tag=f"stretch@{iter + 1} blur={blur:.2f}")
 
             # ================== Progress bar and logging ===========================
             # update the progress bar with per-iteration information

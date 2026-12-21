@@ -72,8 +72,9 @@ class TorusHexagonConstraints(Constraints):
         ]
 
     def get_boundary(self):
+        # hexagon sides are keyed 0..5; opposite sides are glued by translation (see __init__)
         sides = self.sides
-        return [(sides["top"], sides["bottom"][-1::-1]), (sides["left"], sides["right"][-1::-1])]
+        return [(sides[i], sides[i + 3][-1::-1]) for i in range(3)]
 
     def tiling_coloring_number(self):
         return 8

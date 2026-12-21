@@ -13,7 +13,8 @@ def check_triangle_orientation(V, T):
     pa = V[T[:, 0], :].astype(np.float64)
     pb = V[T[:, 1], :].astype(np.float64)
     pc = V[T[:, 2], :].astype(np.float64)
-    det = np.cross(pb - pa, pc - pa)
+    e1, e2 = pb - pa, pc - pa
+    det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]  # 2D cross product (np.cross on 2D vectors fails with numpy 2)
     if det.max() < 0:
         det = -det
     if det.min() < -1e-6:

@@ -93,8 +93,9 @@ class OrbifoldIIHexagonConstraints(Constraints):
         # return A
 
     def get_boundary(self):
+        # hexagon sides are keyed 0..5; pairs glued by the three 120-degree rotations (see __init__)
         sides = self.sides
-        return [(sides["top"], sides["left"]), (sides["bottom"], sides["right"])]
+        return [(sides[0], sides[5][-1::-1]), (sides[2], sides[1][-1::-1]), (sides[4], sides[3][-1::-1])]
 
     def tiling_coloring_number(self):
         return 8

@@ -4,10 +4,14 @@ import torch
 
 # from KKTBuilderPackage.core.boundary_constraints_helpers import *
 from escher.OTE.core.Constraints import Constraints
+from escher.OTE.core.sparse_solve import sparse_solve
 
 
 class OTESolver:
-    def __init__(self, edge_pairs, V, constraints: Constraints):
+    def __init__(self, edge_pairs, V, constraints: Constraints, sparse=False):
+        # sparse=True: SuperLU factorisation of the sparse KKT matrix (escher/OTE/core/sparse_solve.py)
+        # instead of the original dense torch.linalg.solve. Needed for meshes finer than ~60x60.
+        self.sparse = sparse
         self.n_verts = V.shape[0]
         self.__verts = V
         IJ = []
@@ -76,6 +80,8 @@ class OTESolver:
         return KKT
 
     def solve(self, w):
+        if self.sparse:
+            return self.solve_sparse(w)
         verify = True
         KKT = self.build_KKT_matrix(w)
         #### transform into torch_sparse_solve's specific format (float64, make b batched - KKT was generated batched) and solve
@@ -101,6 +107,21 @@ class OTESolver:
         mapped = torch.zeros([self.n_verts, 2])
         mapped[:, 0] = X[0 : mapped.shape[0]]
         mapped[:, 1] = X[mapped.shape[0] : mapped.shape[0] * 2]
+        return mapped, X, success
+
+
+    def solve_sparse(self, w):
+        """Same output as `solve`, with a sparse factorisation. Gradients flow to w through the KKT values."""
+        Wvals = w[self.wInds] * torch.tensor(self.wFacs, dtype=w.dtype, device=w.device).unsqueeze(1)
+        vals = torch.cat([Wvals.squeeze(1), torch.from_numpy(self.cV).to(w.device, w.dtype)], dim=0)
+        n = self.b.shape[0]
+        X, residual = sparse_solve(vals, self.IJ[:, 1].astype(np.int64), self.IJ[:, 2].astype(np.int64), n, self.b)
+        success = residual <= 1e-8
+        if not success:
+            print(f"linear system not solved, error: {residual}")
+        mapped = torch.zeros([self.n_verts, 2])
+        mapped[:, 0] = X[0 : self.n_verts]
+        mapped[:, 1] = X[self.n_verts : self.n_verts * 2]
         return mapped, X, success
 
 
